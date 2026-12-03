@@ -72,6 +72,11 @@ public class FsBlobStore implements BlobStore {
                 // FsBlobContainer uses this method to delete blobs; in that case each blob name is already an absolute path meaning that
                 // the resolution done here is effectively a non-op.
                 Path resolve = path.resolve(blobNames.next());
+                // TODO(szybia): REMOVE BEFORE PR
+                if (resolve.toString().contains("stateless_merge_") || Files.isDirectory(resolve)) {
+                    org.apache.logging.log4j.LogManager.getLogger(FsBlobStore.class)
+                        .info("--> FS168587 deleting [" + resolve + "] dir=" + Files.isDirectory(resolve), new Exception("stack"));
+                }
                 IOUtils.rm(resolve);
             } catch (IOException e) {
                 // IOUtils.rm puts the original exception as a string in the IOException message. Ignore no such file exception.

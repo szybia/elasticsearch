@@ -47,7 +47,8 @@ public class MergeBlobInjector implements IndexEventListener {
     private static final Logger logger = LogManager.getLogger(MergeBlobInjector.class);
 
     /// The content is derived from `seed` rather than kept on heap.
-    public record InjectedBlob(ShardId shardId, long primaryTerm, String blobName, long seed) {
+    // TODO(szybia): REMOVE BEFORE PR, moment only added for #168587
+    public record InjectedBlob(ShardId shardId, long primaryTerm, String blobName, long seed, String moment) {
         public byte[] bytes() {
             final var random = new Random(seed);
             final byte[] bytes = new byte[random.nextInt(1, 4096)];
@@ -193,18 +194,26 @@ public class MergeBlobInjector implements IndexEventListener {
         final byte[] segmentId = new byte[StringHelper.ID_LENGTH];
         random.nextBytes(segmentId);
         final String blobName = MergeBlob.blobName(segmentId);
-        final var injectedBlob = new InjectedBlob(shardId, primaryTerm, blobName, random.nextLong());
+        final var injectedBlob = new InjectedBlob(shardId, primaryTerm, blobName, random.nextLong(), moment.name());
         if (INJECTED.add(injectedBlob) == false) {
+            // TODO(szybia): REMOVE BEFORE PR
+            logger.info("--> MBI168587 skipped already registered merge blob {}", injectedBlob);
             return;
         }
         final byte[] bytes = injectedBlob.bytes();
+        // TODO(szybia): REMOVE BEFORE PR
+        String path = "<unresolved>";
         try {
-            shardBlobContainer.apply(shardId, primaryTerm).writeBlob(OperationPurpose.INDICES, blobName, new BytesArray(bytes), false);
-            logger.debug("injected merge blob {} ({}, {} bytes)", injectedBlob, moment, bytes.length);
+            final BlobContainer container = shardBlobContainer.apply(shardId, primaryTerm);
+            path = container.path().buildAsString();
+            logger.info("--> MBI168587 writing merge blob {} to [{}{}]", injectedBlob, path, blobName);
+            container.writeBlob(OperationPurpose.INDICES, blobName, new BytesArray(bytes), false);
+            logger.info("--> MBI168587 wrote merge blob {} to [{}{}] ({} bytes)", injectedBlob, path, blobName, bytes.length);
         } catch (Exception e) {
             // shard closed, index deleted, repository closed: all expected in tests. A failed write is not a deleted blob, so forget it.
             INJECTED.remove(injectedBlob);
-            logger.debug(() -> "failed to inject merge blob " + injectedBlob + " (" + moment + ")", e);
+            final String failedPath = path;
+            logger.info(() -> "--> MBI168587 failed to write merge blob " + injectedBlob + " to [" + failedPath + blobName + "]", e);
         }
     }
 

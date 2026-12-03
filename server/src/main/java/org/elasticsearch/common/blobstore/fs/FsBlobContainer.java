@@ -163,6 +163,10 @@ public class FsBlobContainer extends AbstractBlobContainer {
     public DeleteResult delete(OperationPurpose purpose) throws IOException {
         final AtomicLong filesDeleted = new AtomicLong(0L);
         final AtomicLong bytesDeleted = new AtomicLong(0L);
+        // TODO(szybia): REMOVE BEFORE PR
+        if (path.toString().contains("/indices/")) {
+            logger.info("--> FS168587 deleting directory [" + path + "]", new Exception("stack"));
+        }
         Files.walkFileTree(path, new SimpleFileVisitor<>() {
             @Override
             public FileVisitResult postVisitDirectory(Path dir, IOException impossible) throws IOException {

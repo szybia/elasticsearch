@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.stateless;
 
 import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.core.LogEvent;
 import org.elasticsearch.ExceptionsHelper;
@@ -130,6 +131,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -214,8 +216,21 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
             );
         }
         if (MERGE_BLOBS_ENABLED) {
-            final boolean injectMergeBlobs = randomBoolean();
-            MergeBlobInjector.resetWithEnabledAndRandomSeed(injectMergeBlobs, randomLong());
+            final boolean injectMergeBlobs = randomBoolean() || true; // TODO(szybia): REMOVE BEFORE PR
+            final long mergeBlobSeed = randomLong();
+            // TODO(szybia): REMOVE BEFORE PR
+            logger.info(
+                "--> MBI168587 test setup: injectMergeBlobs [{}] mergeBlobSeed [{}] uploadMaxCommits [{}] useBasePath [{}] "
+                    + "hollowDisabled [{}] hollowZeroTtl [{}] recoveryThrottling {}",
+                injectMergeBlobs,
+                mergeBlobSeed,
+                uploadMaxCommits,
+                useBasePath,
+                hollowIndexShardsDisabled,
+                hollowIndexShardsZeroTtl,
+                recoveryThrottlingSettings
+            );
+            MergeBlobInjector.resetWithEnabledAndRandomSeed(injectMergeBlobs, mergeBlobSeed);
             if (injectMergeBlobs) {
                 mergeBlobLogCapture = MockLog.capture("");
                 mergeBlobLogCapture.addExpectation(new NoMergeBlobWarningExpectation());
@@ -283,7 +298,8 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
             final ClusterState state = internalCluster().clusterService().state();
             final List<String> problems = new ArrayList<>();
             // re-read on every attempt: a blob is registered before its write and unregistered if the write fails
-            for (var blob : MergeBlobInjector.injected()) {
+            final var injected = MergeBlobInjector.injected();
+            for (var blob : injected) {
                 final var indexMetadata = state.metadata().findIndex(blob.shardId().getIndex());
                 if (indexMetadata.isEmpty() || blob.shardId().id() >= indexMetadata.get().getNumberOfShards()) {
                     continue;
@@ -296,11 +312,55 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
                         problems.add(blob + " has different content");
                     }
                 } catch (Exception e) {
-                    problems.add(blob + " cannot be read: " + e);
+                    problems.add(blob + " cannot be read: " + e + describeShardContainers168587(objectStoreService, blob, injected));
                 }
+            }
+            if (problems.isEmpty() == false) {
+                // TODO(szybia): REMOVE BEFORE PR
+                LogManager.getLogger(AbstractStatelessPluginIntegTestCase.class)
+                    .info("--> MBI168587 teardown check attempt failed, cluster state version [{}]: {}", state.version(), problems);
             }
             assertThat("injected merge blobs missing or modified", problems, empty());
         });
+    }
+
+    // TODO(szybia): REMOVE BEFORE PR
+    private static String describeShardContainers168587(
+        ObjectStoreService objectStoreService,
+        MergeBlobInjector.InjectedBlob missing,
+        Set<MergeBlobInjector.InjectedBlob> injected
+    ) {
+        final var description = new StringBuilder();
+        Set<String> termListing = null;
+        try {
+            termListing = new TreeSet<>(
+                objectStoreService.getProjectBlobContainer(missing.shardId(), missing.primaryTerm())
+                    .listBlobs(OperationPurpose.INDICES)
+                    .keySet()
+            );
+            description.append("; term dir blobs ").append(termListing);
+        } catch (Exception e) {
+            description.append("; term dir listing failed: ").append(e);
+        }
+        try {
+            final var shardContainer = objectStoreService.getProjectBlobContainer(missing.shardId());
+            description.append("; shard dir children ").append(new TreeSet<>(shardContainer.children(OperationPurpose.INDICES).keySet()));
+        } catch (Exception e) {
+            description.append("; shard dir listing failed: ").append(e);
+        }
+        final var others = new ArrayList<String>();
+        for (var other : injected) {
+            if (other.equals(missing) || other.shardId().equals(missing.shardId()) == false) {
+                continue;
+            }
+            if (other.primaryTerm() != missing.primaryTerm()) {
+                continue;
+            }
+            final String status = termListing == null ? "" : termListing.contains(other.blobName()) ? "=present" : "=MISSING";
+            others.add(other.moment() + ":" + other.blobName() + status);
+        }
+        description.append("; other injected blobs of this shard and term ").append(others);
+        return description.toString();
     }
 
     // TODO(szybia): remove once merge blobs are uploaded for real
@@ -536,6 +596,8 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
             builder.put(cacheBoostPreference.getKey(), cacheBoostPreference.getDefault(Settings.EMPTY));
         }
         builder.put(recoveryThrottlingSettings);
+        // TODO(szybia): REMOVE BEFORE PR
+        logger.info("--> MBI168587 randomized node settings {}", builder.build());
         return builder;
     }
 

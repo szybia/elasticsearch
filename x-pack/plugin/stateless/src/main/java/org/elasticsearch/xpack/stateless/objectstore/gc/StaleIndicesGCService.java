@@ -132,6 +132,14 @@ public class StaleIndicesGCService {
                 // and a new index was created while the node was behind. If that's the case it means that
                 // the index is not stale, and it must not be deleted.
                 state.metadata().getProject(projectId).stream().map(IndexMetadata::getIndexUUID).forEach(staleIndexUUIDs::remove);
+                // TODO(szybia): REMOVE BEFORE PR
+                logger.info(
+                    "--> GC168587 local candidates {} consistent state version [{}] indices {} -> deleting {}",
+                    localStateStaleIndexUUIDs.get(projectId),
+                    state.version(),
+                    state.metadata().getProject(projectId).stream().map(im -> im.getIndex().toString()).toList(),
+                    staleIndexUUIDs
+                );
 
                 logger.debug("Delete stale indices [{}] from the object store", staleIndexUUIDs);
                 for (String staleIndexUUID : staleIndexUUIDs) {
