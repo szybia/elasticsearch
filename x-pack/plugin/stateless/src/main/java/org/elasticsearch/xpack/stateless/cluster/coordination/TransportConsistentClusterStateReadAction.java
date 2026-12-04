@@ -22,6 +22,7 @@ import org.elasticsearch.action.support.TransportAction;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateObserver;
 import org.elasticsearch.cluster.block.ClusterBlockLevel;
+import org.elasticsearch.cluster.coordination.Coordinator;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -45,7 +46,7 @@ import java.util.concurrent.Executor;
  * Transport action used to do a consistent cluster state read against the currently elected master.
  * This action relies on the blob store term lease to ensure that the reading node is still member of the cluster,
  * waiting to re-join otherwise. Once the blob store term lease (term, node-left-generation) are aligned the action
- * tries to read the current (term, version) from the latest known elected master. Knowing the elected master (term, version)
+ * tries to read the last accepted (term, version) from the latest known elected master. Knowing the elected master (term, version)
  * the local waits until the locally applied cluster state is at least on the (term, version).
  */
 public final class TransportConsistentClusterStateReadAction extends TransportAction<
@@ -64,13 +65,15 @@ public final class TransportConsistentClusterStateReadAction extends TransportAc
     private final Executor executor;
     private final StatelessClusterConsistencyService consistencyService;
     private final ThreadPool threadPool;
+    private final Coordinator coordinator;
 
     @Inject
     public TransportConsistentClusterStateReadAction(
         TransportService transportService,
         ActionFilters actionFilters,
         ClusterService clusterService,
-        StatelessClusterConsistencyService consistencyService
+        StatelessClusterConsistencyService consistencyService,
+        Coordinator coordinator
     ) {
         super(NAME, actionFilters, transportService.getTaskManager(), EsExecutors.DIRECT_EXECUTOR_SERVICE);
         this.clusterService = clusterService;
@@ -78,9 +81,11 @@ public final class TransportConsistentClusterStateReadAction extends TransportAc
         this.executor = EsExecutors.DIRECT_EXECUTOR_SERVICE;
         this.consistencyService = consistencyService;
         this.threadPool = clusterService.threadPool();
+        this.coordinator = coordinator;
+        // Not the direct executor: reading the accepted state takes the coordinator mutex, which is held while persisting a new state.
         transportService.registerRequestHandler(
             MASTER_NODE_ACTION,
-            executor,
+            threadPool.generic(),
             ReadMasterTermAndVersionRequest::new,
             (request, channel, task) -> readMasterClusterStateTermAndVersion(task, request, new ChannelActionListener<>(channel))
         );
@@ -178,7 +183,10 @@ public final class TransportConsistentClusterStateReadAction extends TransportAc
                 return;
             }
 
-            listener.onResponse(new ReadMasterTermAndVersionResponse(state.term(), state.version()));
+            // The master applies a state only after the other nodes have applied it (or the publication times out), so its applied state
+            // can lag what it has already published. Report the accepted state so the reading node waits for a state it may be applying.
+            var acceptedState = coordinator.getLastAcceptedState();
+            listener.onResponse(new ReadMasterTermAndVersionResponse(acceptedState.term(), acceptedState.version()));
         } finally {
             request.decRef();
         }
