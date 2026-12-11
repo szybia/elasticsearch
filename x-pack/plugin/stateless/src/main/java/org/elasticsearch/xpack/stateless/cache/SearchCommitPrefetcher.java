@@ -103,6 +103,7 @@ public class SearchCommitPrefetcher {
     private final FileTimestampResolver fileTimestampResolver;
     private final RegionTimestampResolver regionTimestampResolver;
     private final Executor executor;
+    private final StatelessSharedBlobCacheService.RegionFetchScheduler mergeBlobRegionScheduler;
     private final ThreadPool threadPool;
     private final boolean prefetchInBackground;
     private final boolean prefetchNonUploadedCommits;
@@ -149,6 +150,7 @@ public class SearchCommitPrefetcher {
         RegionTimestampResolver regionTimestampResolver,
         ThreadPool threadPool,
         Executor executor,
+        MergeBlobRegionFetchScheduler mergeBlobRegionScheduler,
         ClusterSettings clusterSettings,
         SearchCommitPrefetcherDynamicSettings prefetcherDynamicSettings,
         SearchCommitPrefetcherMetrics metrics
@@ -160,6 +162,7 @@ public class SearchCommitPrefetcher {
         this.fileTimestampResolver = fileTimestampResolver;
         this.regionTimestampResolver = regionTimestampResolver;
         this.executor = executor;
+        this.mergeBlobRegionScheduler = mergeBlobRegionScheduler;
         this.threadPool = threadPool;
         // we're using a component that manages the dynamic settings needed for the prefetch component because
         // we need it to initialize itself earlier in the node lifecycle
@@ -424,12 +427,12 @@ public class SearchCommitPrefetcher {
         assert mergeBlobLengthBytes > 0L : mergeBlobLengthBytes;
         // TODO(merge-blobs) Remaining work (elasticsearch-team#5709):
         // - skip when prefetching is disabled or the shard is search-idle (elasticsearch-team#5711)
-        // - decide how merge prefetches share the prefetch executor with commit prefetches (prioritization scheme?)
         // - add metrics for merge blob prefetching (count, duration, bytes) (note: make sure `CachePopulationReason` is correct)
         // - cancel if shard moves, and/or any scenario where we should abandon warming (make sure logging on cancel is handled)
         // - rename and refactor this class, it no longer prefetches commits only (maybe split out merge blob prefetching)
 
         final long prefetchingStarted = threadPool.relativeTimeInMillis();
+        // todo(merge-blobs): there's no longer a need to double-fork here?
         // fork, because we might be here on a transport thread, and if the cache needs to evict regions, it acquires a lock
         threadPool.generic().execute(ActionRunnable.wrap(ActionListener.assertOnce(listener), l -> {
             final var prefetchedBytes = new AtomicLong();
@@ -457,7 +460,7 @@ public class SearchCommitPrefetcher {
                 writeBuffer::get,
                 prefetchedBytes::addAndGet,
                 executor,
-                StatelessSharedBlobCacheService.RegionFetchScheduler.IMMEDIATE,
+                mergeBlobRegionScheduler,
                 prefetcherDynamicSettings.forcePrefetchMergeBlobs(),
                 timestampMillis,
                 true,
@@ -717,10 +720,14 @@ public class SearchCommitPrefetcher {
         public PrefetchExecutor(ThreadPool threadPool) {
             this.throttledFetchExecutor = new ThrottledTaskRunner(
                 PrefetchExecutor.class.getCanonicalName(),
-                // Leave room for the recovery and online pre-warming to make progress
-                threadPool.info(PREWARM_THREAD_POOL).getMax() / 2 + 1,
+                maxRunningTasks(threadPool),
                 threadPool.executor(StatelessThreadPools.PREWARM_THREAD_POOL)
             );
+        }
+
+        static int maxRunningTasks(ThreadPool threadPool) {
+            // Leave room for the recovery and online pre-warming to make progress
+            return threadPool.info(PREWARM_THREAD_POOL).getMax() / 2 + 1;
         }
 
         @Override
