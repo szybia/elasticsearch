@@ -16,6 +16,7 @@ import org.apache.lucene.search.ReferenceManager;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.metadata.IndexReshardingMetadata;
@@ -54,6 +55,8 @@ import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.index.shard.ShardLongFieldRange;
 import org.elasticsearch.index.translog.Translog;
 import org.elasticsearch.index.translog.TranslogStats;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 import org.elasticsearch.search.suggest.completion.CompletionStats;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcher;
@@ -148,6 +151,11 @@ public class SearchEngine extends Engine {
     // the current openReaders state. Lets a reader-close listener know whether a retain pass is already "owed" so
     // it only enqueues one coalesced retainOpenReaderFiles task per batch of closes.
     private boolean openReadersChanged = false;
+
+    // TODO(szybia): REMOVE BEFORE PR
+    // Open searcher suppliers, tracked only at TRACE to find who holds old readers (#168847)
+    private static final Logger diagLogger = LogManager.getLogger(SearchEngine.class);
+    private final Map<SearcherSupplier, OpenSearcherSupplier> openSearcherSuppliers = new ConcurrentHashMap<>();
 
     // Keyed by segments file name. Insertions happen only on the processCommitTaskRunner thread;
     // removals are driven by SharedPITCommitState's refcount reaching zero (any thread).
@@ -593,6 +601,17 @@ public class SearchEngine extends Engine {
             sb.append(']');
         }
         sb.append(" currentCommit=").append(currentPrimaryTermGeneration);
+        // TODO(szybia): REMOVE BEFORE PR
+        final long currentGeneration = currentPrimaryTermGeneration.generation();
+        sb.append(" openSearcherSuppliers=").append(openSearcherSuppliers.size()).append(" [");
+        int j = 0;
+        for (var holder : openSearcherSuppliers.values()) {
+            sb.append(j++ == 0 ? "" : "; ").append(holder);
+            if (holder.readerGeneration < currentGeneration) {
+                sb.append(" acquired at:\n").append(ExceptionsHelper.stackTrace(holder.acquiredAt));
+            }
+        }
+        sb.append(']');
         return sb.toString();
     }
 
@@ -1230,15 +1249,29 @@ public class SearchEngine extends Engine {
     ) throws EngineException {
         final SearcherSupplier delegate = super.acquireSearcherSupplier(wrapper, scope, externalDirectoryReaderWrapper, referenceManager);
         String commitId = Base64.getEncoder().encodeToString(getLastCommittedSegmentInfos().getId());
-        return new SearcherSupplier(Function.identity()) {
+        // TODO(szybia): REMOVE BEFORE PR
+        final OpenSearcherSupplier diagHolder = diagLogger.isTraceEnabled() ? new OpenSearcherSupplier(scope) : null;
+        final SearcherSupplier supplier = new SearcherSupplier(Function.identity()) {
             @Override
             protected void doClose() {
-                delegate.close();
+                try {
+                    delegate.close();
+                } finally {
+                    // TODO(szybia): REMOVE BEFORE PR
+                    if (diagHolder != null && openSearcherSuppliers.remove(this) != null) {
+                        diagLogger.trace("{} released searcher supplier [{}]", shardId, diagHolder);
+                    }
+                }
             }
 
             @Override
             public Searcher acquireSearcherInternal(String source) {
-                return delegate.acquireSearcher(source);
+                final Searcher searcher = delegate.acquireSearcher(source);
+                // TODO(szybia): REMOVE BEFORE PR
+                if (diagHolder != null && diagHolder.onFirstSearcher(source, searcher)) {
+                    diagLogger.trace("{} acquired searcher supplier [{}]", shardId, diagHolder);
+                }
+                return searcher;
             }
 
             @Override
@@ -1246,6 +1279,52 @@ public class SearchEngine extends Engine {
                 return commitId;
             }
         };
+        // TODO(szybia): REMOVE BEFORE PR
+        if (diagHolder != null) {
+            openSearcherSuppliers.put(supplier, diagHolder);
+        }
+        return supplier;
+    }
+
+    // TODO(szybia): REMOVE BEFORE PR
+    private static final class OpenSearcherSupplier {
+        private final SearcherScope scope;
+        private final String thread = Thread.currentThread().getName();
+        private final long acquiredAtMillis = System.currentTimeMillis();
+        private final Exception acquiredAt = new Exception("searcher supplier acquired here");
+        private volatile String source;
+        private volatile long readerGeneration = -1L;
+
+        OpenSearcherSupplier(SearcherScope scope) {
+            this.scope = scope;
+        }
+
+        boolean onFirstSearcher(String source, Searcher searcher) {
+            if (this.source != null) {
+                return false;
+            }
+            this.source = source;
+            try {
+                readerGeneration = searcher.getDirectoryReader().getIndexCommit().getGeneration();
+            } catch (IOException e) {
+                // diagnostics only, keep the unknown generation
+            }
+            return true;
+        }
+
+        @Override
+        public String toString() {
+            return "source="
+                + source
+                + " scope="
+                + scope
+                + " readerGeneration="
+                + readerGeneration
+                + " thread="
+                + thread
+                + " ageMillis="
+                + (System.currentTimeMillis() - acquiredAtMillis);
+        }
     }
 
     @Override

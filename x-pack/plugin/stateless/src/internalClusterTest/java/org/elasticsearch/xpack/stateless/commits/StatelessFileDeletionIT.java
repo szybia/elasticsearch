@@ -735,6 +735,17 @@ public class StatelessFileDeletionIT extends AbstractStatelessPluginIntegTestCas
         assertEquals(beforeSeqNoStats.getMaxSeqNo(), afterSeqNoStats.getMaxSeqNo());
     }
 
+    // TODO(szybia): REMOVE BEFORE PR
+    @TestIssueLogging(
+        issueUrl = "https://github.com/elastic/elasticsearch/issues/168847",
+        value = "org.elasticsearch.xpack.stateless.commits.StatelessCommitService:TRACE,"
+            + "org.elasticsearch.xpack.stateless.commits.BlobReference:TRACE,"
+            + "org.elasticsearch.xpack.stateless.commits.StatelessCommitCleaner:DEBUG,"
+            + "org.elasticsearch.xpack.stateless.action.TransportNewCommitNotificationAction:DEBUG,"
+            + "org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService:DEBUG,"
+            + "org.elasticsearch.xpack.stateless.engine.SearchEngine:TRACE,"
+            + "org.elasticsearch.index.engine.Engine:DEBUG"
+    )
     public void testStaleCommitsArePrunedAfterBeingReleased() throws Exception {
         startMasterOnlyNode();
         int deleteDelayMillis = rarely() ? randomIntBetween(500, 1000) : 0;
@@ -761,10 +772,23 @@ public class StatelessFileDeletionIT extends AbstractStatelessPluginIntegTestCas
         // We need to refresh so the local index reader releases the reference from the previous commit
         assertNoFailures(client().admin().indices().prepareRefresh(indexName).execute().get());
 
-        assertBusy(() -> {
-            var bccBlobsAfterMerging = listBccBlobsWithAbsolutePath(shardCommitsContainer);
-            assertThat(Sets.intersection(bccBlobsBeforeMerging, bccBlobsAfterMerging), empty());
-        });
+        // TODO(szybia): REMOVE BEFORE PR
+        final var diagShard = findIndexShard(indexName);
+        final var diagCommitService = ((IndexEngine) diagShard.getEngineOrNull()).getStatelessCommitService();
+        logBlobRetention("after the refresh", diagCommitService, diagShard.shardId(), shardCommitsContainer);
+        try {
+            assertBusy(() -> {
+                var bccBlobsAfterMerging = listBccBlobsWithAbsolutePath(shardCommitsContainer);
+                assertThat(Sets.intersection(bccBlobsBeforeMerging, bccBlobsAfterMerging), empty());
+            });
+        } catch (AssertionError e) {
+            logger.info(
+                "--> index node local readers after the assertBusy failed: {}",
+                diagCommitService.getShardLocalCommitsTracker(diagShard.shardId()).shardLocalReadersTracker().getOpenReaders().values()
+            );
+            logBlobRetention("after the assertBusy failed", diagCommitService, diagShard.shardId(), shardCommitsContainer);
+            throw e;
+        }
         long millisForDeletions = System.currentTimeMillis() - millisBeforeDeletions;
         assertThat("delete delay should have taken effect", millisForDeletions, greaterThan((long) deleteDelayMillis));
         assertThat(

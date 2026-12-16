@@ -151,11 +151,13 @@ public class TransportNewCommitNotificationAction extends TransportBroadcastUnpr
                 searchShardSizeCollector.collectShardSize(shard.shardId());
                 final Set<PrimaryTermAndGeneration> acquiredPrimaryTermAndGenerations = searchEngine.getAcquiredPrimaryTermAndGenerations();
                 if (logger.isDebugEnabled()) {
+                    // TODO(szybia): REMOVE BEFORE PR (uploaded flag added for #168847)
                     logger.debug(
-                        "{} responding to new commit notification [bcc={}, cc={}] with BCCs in use {} ({})",
+                        "{} responding to new commit notification [bcc={}, cc={}, uploaded={}] with BCCs in use {} ({})",
                         request.shardId(),
                         request.getBatchedCompoundCommitGeneration(),
                         request.getCompoundCommit().primaryTermAndGeneration(),
+                        request.isUploaded(),
                         new TreeSet<>(acquiredPrimaryTermAndGenerations),
                         searchEngine.describeAcquiredPrimaryTermAndGenerations()
                     );
