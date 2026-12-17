@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.stateless.cache;
 
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.blobcache.common.ByteRange;
 import org.elasticsearch.common.util.concurrent.InstrumentedThrottledTaskRunner;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
@@ -21,7 +22,7 @@ import java.util.function.Consumer;
 /// so this also bounds how many merge blob regions are reserved in the cache at a time.
 ///
 /// Primarily used for not starving commit prefetching by prefetching too many merge blob regions.
-public class MergeBlobRegionPrefetchScheduler implements StatelessSharedBlobCacheService.RegionFetchScheduler {
+public class MergeBlobRegionPrefetchScheduler {
 
     private final InstrumentedThrottledTaskRunner<ActionListener<Releasable>> runner;
 
@@ -40,8 +41,7 @@ public class MergeBlobRegionPrefetchScheduler implements StatelessSharedBlobCach
         );
     }
 
-    @Override
-    public void schedule(long regionBlobOffset, Consumer<ActionListener<Boolean>> regionFetch, ActionListener<Boolean> listener) {
+    public void schedule(ByteRange regionRange, Consumer<ActionListener<Void>> regionFetch, ActionListener<Void> listener) {
         runner.enqueueTask(new ActionListener<>() {
             @Override
             public void onResponse(Releasable releasable) {
@@ -55,7 +55,7 @@ public class MergeBlobRegionPrefetchScheduler implements StatelessSharedBlobCach
 
             @Override
             public String toString() {
-                return "merge blob region fetch at offset [" + regionBlobOffset + "]";
+                return "merge blob region fetch of range " + regionRange;
             }
         });
     }

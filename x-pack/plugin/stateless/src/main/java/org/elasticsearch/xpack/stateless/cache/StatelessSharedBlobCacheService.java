@@ -41,6 +41,7 @@ import org.elasticsearch.xpack.stateless.lucene.FileCacheKey;
 
 import java.nio.ByteBuffer;
 import java.util.concurrent.Executor;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import java.util.function.LongSupplier;
@@ -250,23 +251,18 @@ public class StatelessSharedBlobCacheService extends SharedBlobCacheService<File
         ActionListener<Void> listener,
         String... threadPools
     ) {
-        var startRegion = getRegion(byteRange.start());
-        var endRegion = getEndingRegion(byteRange.end());
         try (RefCountingListener listeners = new RefCountingListener(listener)) {
-            for (int region = startRegion; region <= endRegion; region++) {
-                final int regionToFetch = region;
-                long regionRangeStart = Math.max(getRegionStart(region), byteRange.start());
-                long regionRangeEnd = Math.min(getRegionEnd(region), byteRange.end());
+            forEachRegionRange(byteRange, (region, regionRange) -> {
                 var adjustedByteRange = cacheBlobReader.getRange(
-                    regionRangeStart,
-                    Math.toIntExact(regionRangeEnd - regionRangeStart),
-                    byteRange.end() - regionRangeStart
+                    regionRange.start(),
+                    Math.toIntExact(regionRange.length()),
+                    byteRange.end() - regionRange.start()
                 );
                 regionScheduler.schedule(
-                    regionRangeStart,
+                    regionRange.start(),
                     regionListener -> fetchRange(
                         cacheKey,
-                        regionToFetch,
+                        region,
                         adjustedByteRange,
                         // this is not really used
                         byteRange.length(),
@@ -289,7 +285,17 @@ public class StatelessSharedBlobCacheService extends SharedBlobCacheService<File
                     ),
                     listeners.acquire().map(populated -> null)
                 );
-            }
+            });
+        }
+    }
+
+    public void forEachRegionRange(ByteRange byteRange, BiConsumer<Integer, ByteRange> consumer) {
+        var startRegion = getRegion(byteRange.start());
+        var endRegion = getEndingRegion(byteRange.end());
+        for (int region = startRegion; region <= endRegion; region++) {
+            long regionRangeStart = Math.max(getRegionStart(region), byteRange.start());
+            long regionRangeEnd = Math.min(getRegionEnd(region), byteRange.end());
+            consumer.accept(region, ByteRange.of(regionRangeStart, regionRangeEnd));
         }
     }
 
@@ -297,7 +303,7 @@ public class StatelessSharedBlobCacheService extends SharedBlobCacheService<File
     /// longer be evicted until the region is fetched, and then fetches it. So the caller can order the regions, for example by their offset
     /// in their blob, and bound how many of them are in flight, before any of them is allocated.
     @FunctionalInterface
-    public interface RegionFetchScheduler {
+    interface RegionFetchScheduler {
         /// Starts the fetch of the region right away.
         RegionFetchScheduler IMMEDIATE = (regionBlobOffset, regionFetch, listener) -> regionFetch.accept(listener);
 

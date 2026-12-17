@@ -104,7 +104,7 @@ public class SearchCommitPrefetcher {
     private final FileTimestampResolver fileTimestampResolver;
     private final RegionTimestampResolver regionTimestampResolver;
     private final Executor executor;
-    private final StatelessSharedBlobCacheService.RegionFetchScheduler mergeBlobRegionScheduler;
+    private final MergeBlobRegionPrefetchScheduler mergeBlobRegionScheduler;
     private final ThreadPool threadPool;
     private final boolean prefetchInBackground;
     private final boolean prefetchNonUploadedCommits;
@@ -151,7 +151,7 @@ public class SearchCommitPrefetcher {
         RegionTimestampResolver regionTimestampResolver,
         ThreadPool threadPool,
         Executor executor,
-        StatelessSharedBlobCacheService.RegionFetchScheduler mergeBlobRegionScheduler,
+        MergeBlobRegionPrefetchScheduler mergeBlobRegionScheduler,
         ClusterSettings clusterSettings,
         SearchCommitPrefetcherDynamicSettings prefetcherDynamicSettings,
         SearchCommitPrefetcherMetrics metrics
@@ -437,7 +437,6 @@ public class SearchCommitPrefetcher {
         threadPool.generic().execute(ActionRunnable.wrap(ActionListener.assertOnce(listener), l -> {
             final var prefetchedBytes = new AtomicLong();
             final var cacheKey = new FileCacheKey(shardId, mergeBlob);
-            final var rangeToPrefetch = ByteRange.of(0L, mergeBlobLengthBytes);
             final long timestampMillis = regionTimestampResolver.resolveRegionTimestampMillis(
                 BlobFileRanges.midpointMillisOrUnknownForCache(timestampFieldValueRange)
             );
@@ -452,19 +451,7 @@ public class SearchCommitPrefetcher {
                 timestampFieldValueRange,
                 timestampMillis
             );
-            cacheService.fetchRange(
-                cacheKey,
-                rangeToPrefetch,
-                cacheBlobReader,
-                this,
-                writeBuffer::get,
-                prefetchedBytes::addAndGet,
-                executor,
-                mergeBlobRegionScheduler,
-                prefetcherDynamicSettings.forcePrefetchMergeBlobs(),
-                timestampMillis,
-                true,
-                new ActionListener<>() {
+            try (var listeners = new RefCountingListener(new ActionListener<>() {
                     @Override
                     public void onResponse(Void ignored) {
                         onCompletion(null);
@@ -500,8 +487,29 @@ public class SearchCommitPrefetcher {
                             logger.warn("unexpected exception thrown, ignoring", unexpected);
                         }
                     }
-                }
-            );
+                })) {
+                cacheService.forEachRegionRange(
+                    ByteRange.of(0L, mergeBlobLengthBytes),
+                    (region, regionRange) -> mergeBlobRegionScheduler.schedule(
+                        regionRange,
+                        regionListener -> cacheService.fetchRange(
+                            cacheKey,
+                            regionRange,
+                            cacheBlobReader,
+                            this,
+                            writeBuffer::get,
+                            prefetchedBytes::addAndGet,
+                            executor,
+                            StatelessSharedBlobCacheService.RegionFetchScheduler.IMMEDIATE,
+                            prefetcherDynamicSettings.forcePrefetchMergeBlobs(),
+                            timestampMillis,
+                            true,
+                            regionListener
+                        ),
+                        listeners.acquire()
+                    )
+                );
+            }
         }));
     }
 
